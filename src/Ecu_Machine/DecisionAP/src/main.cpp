@@ -181,6 +181,7 @@ bool publishFinalFrame(planning::PlanningFinalPipelineCore &pipeline,
                        const planning::RouteCheckpoint &goal,
                        bool log_details,
                        bool emit_auxiliary,
+                       bool send_trajectory,
                        FinalFrameTiming *timing = nullptr) {
   const auto started = std::chrono::steady_clock::now();
   const auto result = pipeline.onFrame(frame);
@@ -265,6 +266,7 @@ bool publishFinalFrame(planning::PlanningFinalPipelineCore &pipeline,
     timing->qp_solved = result.smoother_solved;
   }
   if (!event) return false;
+  if (!send_trajectory) return false;
   const auto sent = trajectory.planning_scenarioplanning_trajectory.Send(*event);
   if (timing)
     timing->send_ms = std::chrono::duration<double, std::milli>(
@@ -889,6 +891,8 @@ class FrameProducer {
     std::uint64_t odometry_generation = 0;
     std::uint64_t frame_count = 0;
     double last_aux_stamp_s = -std::numeric_limits<double>::infinity();
+    double last_trajectory_stamp_s = -std::numeric_limits<double>::infinity();
+    double next_trajectory_stamp_s = -std::numeric_limits<double>::infinity();
     std::uint64_t incomplete_count = 0;
     std::uint64_t rejected_count = 0;
     bool sent_once = false;
@@ -1134,6 +1138,12 @@ class FrameProducer {
             lane_ids);
         ++frame_count;
         FinalFrameTiming timing;
+        // Odometry arrives at 40 Hz. Publish Event 12506 at 8 Hz
+        // while continuing to run the planning pipeline for every input frame.
+        constexpr double trajectory_period_s = 1.0 / 8.0;
+        const bool trajectory_clock_reset = stamp < last_trajectory_stamp_s - 1.0e-3;
+        const bool trajectory_due =
+            stamp + 0.002 >= next_trajectory_stamp_s || trajectory_clock_reset;
         const bool published = publishFinalFrame(final_pipeline, trajectory_, scenario_trajectory_,
                               metrics_, remaining_, *evaluator, *remaining_calculator,
                               route.route, cruise.objects,
@@ -1141,7 +1151,15 @@ class FrameProducer {
                               std::string(odom.header.frame_id.c_str()),
                               route.goal, !sent_once || frame_count % 100 == 0,
                               emit_auxiliary,
+                              trajectory_due,
                               &timing);
+        if (published) {
+          next_trajectory_stamp_s =
+              !std::isfinite(next_trajectory_stamp_s) || trajectory_clock_reset
+                  ? stamp + trajectory_period_s
+                  : std::max(next_trajectory_stamp_s + trajectory_period_s, stamp + 0.025);
+          last_trajectory_stamp_s = stamp;
+        }
         if (trace_timing) {
           const double wall_s = nowSeconds();
           std::fprintf(stderr,
@@ -1152,7 +1170,7 @@ class FrameProducer {
               "qp_first_iter=%d qp_iter=%d qp_points=%zu "
               "qp_backend=%s qp_retried=%d qp_solved=%d "
               "ego_speed_mps=%.3f ego_x=%.3f ego_y=%.3f\n",
-              published ? "sent" : "rejected",
+              published ? "sent" : trajectory_due ? "rejected" : "skipped",
               static_cast<unsigned long long>(frame_count), wall_s, stamp,
               (wall_s - stamp) * 1000.0,
               std::chrono::duration<double, std::milli>(
@@ -1183,7 +1201,8 @@ class FrameProducer {
           if (!sent_once || frame_count % 100 == 0)
             log_.LogInfo() << "Published final trajectory Event 12506";
           sent_once = true;
-        } else if (++rejected_count == 1 || rejected_count % 100 == 0) {
+        } else if (trajectory_due &&
+                   (++rejected_count == 1 || rejected_count % 100 == 0)) {
           log_.LogWarn() << "Final trajectory was not published; check validation and subscriber";
         }
       } catch (const std::exception &error) {
